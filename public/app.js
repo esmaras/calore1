@@ -2518,7 +2518,7 @@ function renderSeason(container) {
   if (allowed) {
     const addSeasonPanel = h("div", { class: "panel" });
     addSeasonPanel.appendChild(h("h2", {}, "Add Season"));
-    addSeasonPanel.appendChild(h("p", { class: "muted panel-note" }, "Starts empty — its own standings, upgrade tracker, and FICC backlog, separate from every other season."));
+    addSeasonPanel.appendChild(h("p", { class: "muted panel-note" }, "Starts with its own standings, upgrade tracker, and FICC backlog, separate from every other season. Each driver's upgrade cards carry over from the previous season once that season has ended. If you add a season before ending the previous one, the cards carry over when you end it."));
     const labelInput = h("input", { type: "text", placeholder: "Label (e.g. 1962)" });
     const errorEl = h("div", { class: "auth-error" });
     const row = h("div", { style: "display:flex; gap:10px; align-items:flex-end;" });

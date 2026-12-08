@@ -42,6 +42,63 @@ const DEFAULT_POINTS_TABLE = [
   { position: 8, points: 0 },
 ];
 
+// Seeds every driver's Upgrade Tracker row in `nextSeasonNumber` with what
+// they finished `priorSeasonNumber` holding. Only ever called once the prior
+// season has ended — Standings/the Upgrade Tracker both lock the moment a
+// season ends (see seasonEndedLock), so "final position"/"final upgrades"
+// are stable facts by then, not a still-moving target. Called from two
+// places so the order of "+ Add season" and "End Season" doesn't matter:
+// createNextSeason (prior season already ended) and POST /:n/end (next
+// season was created early, before this one ended).
+//
+// carryoverUpgrades is the frozen baseline the swap-count check in
+// upgrade-tracker.routes.js diffs future edits against; swapAllowance is
+// this driver's finishing position looked up against the swap-limit table,
+// likewise frozen so a later edit to that table can't retroactively change
+// an allowance already in effect. A brand-new driver with no entry in the
+// prior season gets no carryover and no limit, i.e. unrestricted.
+//
+// When the next season's row already exists (created early): its sponsor
+// and modification are kept. Its upgrades are replaced with the carryover,
+// since anything picked before the prior season ended had no real baseline
+// to swap from — unless the row was already seeded once and the driver has
+// since made swaps against it (a season ended, reopened and ended again),
+// in which case those picks are kept and only the baseline is refreshed.
+// Skipped entirely once the next season has race results, so a season
+// that's already underway is never rewritten.
+async function seedUpgradeCarryover(all, priorSeasonNumber, nextSeasonNumber) {
+  const nextHasResults = all.some(
+    (i) => i.itemType === itemTypes.STANDINGS && i.season === nextSeasonNumber && (i.races || []).some((r) => r != null)
+  );
+  if (nextHasResults) return;
+
+  const priorAssembled = assembleData(all, priorSeasonNumber);
+  const positionByDriverId = Object.fromEntries(priorAssembled.standings.drivers.map((d) => [d.driverId, d.position]));
+  const swapLimitByPosition = Object.fromEntries(priorAssembled.offSeasonBudget.swapAllowanceTable.map((w) => [w.position, w.maxSwaps]));
+  const existingByDriverId = Object.fromEntries(
+    all.filter((i) => i.itemType === itemTypes.UPGRADETRACKER && i.season === nextSeasonNumber).map((r) => [r.driverId, r])
+  );
+  const sameParts = (a, b) => JSON.stringify([...(a || [])].filter((p) => p != null).sort()) === JSON.stringify([...(b || [])].filter((p) => p != null).sort());
+
+  for (const entry of priorAssembled.upgradeTracker.entries) {
+    const position = positionByDriverId[entry.driverId];
+    const existing = existingByDriverId[entry.driverId];
+    const alreadySwapped = Array.isArray(existing?.carryoverUpgrades) && !sameParts(existing.upgrades, existing.carryoverUpgrades);
+    // eslint-disable-next-line no-await-in-loop
+    await repo.putItem({
+      ...keys.upgradeTracker(entry.driverId, nextSeasonNumber),
+      itemType: itemTypes.UPGRADETRACKER,
+      driverId: entry.driverId,
+      season: nextSeasonNumber,
+      sponsor: existing?.sponsor ?? null,
+      upgrades: alreadySwapped ? existing.upgrades : entry.upgrades,
+      modification: existing?.modification ?? 0,
+      carryoverUpgrades: entry.upgrades,
+      swapAllowance: position != null ? swapLimitByPosition[position] ?? null : null,
+    });
+  }
+}
+
 // Creates a brand-new season: seasonNumber auto-increments (no artificial
 // cap — "unlimited seasons"), computed from whatever seasons already exist
 // rather than tracked separately, so it can't drift out of sync with
@@ -97,41 +154,12 @@ async function createNextSeason({ label }) {
     });
   }
 
-  // Off-season catch-up: seed every driver's new-season Upgrade Tracker row
-  // with what they finished the PRIOR season holding, once that season has
-  // actually ended — Standings/the Upgrade Tracker both lock the moment a
-  // season ends (see seasonEndedLock), so "final position"/"final upgrades"
-  // are stable facts by then, not a still-moving target. Applies no matter
-  // which action created this season — a plain "+ Add season" click gets
-  // the same carryover as "End Off-Season & Begin Next Season", since a
-  // driver's baseline shouldn't depend on which button happened to create
-  // the season. carryoverUpgrades is the frozen baseline the swap-count
-  // check in upgrade-tracker.routes.js diffs future edits against;
-  // swapAllowance is this driver's finishing position looked up against
-  // the swap-limit table, likewise frozen so a later edit to that table
-  // can't retroactively change an allowance already in effect. A brand-new
-  // driver with no entry in the prior season gets no carryover and no
-  // limit (both null/empty), i.e. unrestricted, same as before.
-  if (priorSeasonItem?.ended) {
-    const priorAssembled = assembleData(all, priorSeasonNumber);
-    const positionByDriverId = Object.fromEntries(priorAssembled.standings.drivers.map((d) => [d.driverId, d.position]));
-    const swapLimitByPosition = Object.fromEntries(priorAssembled.offSeasonBudget.swapAllowanceTable.map((w) => [w.position, w.maxSwaps]));
-    for (const entry of priorAssembled.upgradeTracker.entries) {
-      const position = positionByDriverId[entry.driverId];
-      // eslint-disable-next-line no-await-in-loop
-      await repo.putItem({
-        ...keys.upgradeTracker(entry.driverId, nextSeasonNumber),
-        itemType: itemTypes.UPGRADETRACKER,
-        driverId: entry.driverId,
-        season: nextSeasonNumber,
-        sponsor: null,
-        upgrades: entry.upgrades,
-        modification: 0,
-        carryoverUpgrades: entry.upgrades,
-        swapAllowance: position != null ? swapLimitByPosition[position] ?? null : null,
-      });
-    }
-  }
+  // Off-season catch-up: carry each driver's final upgrades into this new
+  // season, if the prior season has already ended. If it hasn't, the
+  // carryover happens later instead, when that season is ended (see
+  // POST /:seasonNumber/end) — so the order an admin does these in doesn't
+  // matter.
+  if (priorSeasonItem?.ended) await seedUpgradeCarryover(all, priorSeasonNumber, nextSeasonNumber);
 
   return item;
 }
@@ -202,6 +230,14 @@ router.post("/:seasonNumber/end", requireAdmin, async (req, res) => {
     endedCarryoverByDriver: carryoverByDriver,
     endedDriverIdentities: driverIdentities,
   });
+
+  // The next season may already exist (created before this one ended). Its
+  // upgrades couldn't carry over at creation time, so do it now. Uses the
+  // pre-update `all`, which is fine: only `ended` changed, and picks are
+  // what's being carried.
+  const nextSeasonNumbers = all.filter((i) => i.itemType === itemTypes.SEASON && i.seasonNumber > seasonNumber).map((i) => i.seasonNumber);
+  if (nextSeasonNumbers.length) await seedUpgradeCarryover(all, seasonNumber, Math.min(...nextSeasonNumbers));
+
   res.json(updated);
 });
 
